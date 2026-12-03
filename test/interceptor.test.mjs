@@ -65,6 +65,25 @@ test('Clerk, both memory extensions, quiet, utility and structured JSON calls by
     assert.equal((await f.send()).untouched, false);
 });
 
+test('Clerk, named memory extensions, and quiet Gemini system instructions bypass full-prompt mode', async t => {
+    const f = fixture();
+    t.after(f.uninstall);
+    f.start();
+    const gemini = (field, text, type = 'normal') => ({
+        type, stream: true, [field]: { parts: [{ text }] },
+        contents: [{ role: 'user', parts: [{ text: 'story' }] }],
+    });
+    for (const [payload, reason] of [
+        [gemini('systemInstruction', 'You are LPE Clerk, a precise background simulation state-tracker for a fictional RPG.'), 'clerk'],
+        [gemini('system_instruction', 'ST-LPE-Dynamic-Memory assistant'), 'memory'],
+        [gemini('systemInstruction', 'You are fish-memory assistant'), 'memory'],
+        [gemini('system_instruction', 'ordinary system rules', 'quiet'), 'auxiliary'],
+    ]) {
+        assert.equal((await f.send(payload)).untouched, true);
+        assert.equal(f.statuses.at(-1).lastBypass.reason, reason);
+    }
+});
+
 test('quiet, impersonation, dry runs, stopped and ended turns leave the gate closed', async t => {
     const f = fixture();
     t.after(f.uninstall);
@@ -99,6 +118,22 @@ test('fetch preserves caller input, receiver, upstream wrapper and the exact str
     assert.equal(f.statuses.at(-1).lastProcessed.pageCount, 1);
     const { wire: second } = await f.send();
     assert.equal(second.messages[0].content, body.messages[0].content);
+});
+
+test('repeated story requests reuse renderer output without changing the payload or stream', async t => {
+    let encodes = 0;
+    const f = fixture({ encode: async () => ({ ...image, encode: ++encodes }) });
+    t.after(f.uninstall);
+    f.start();
+    const first = await f.send();
+    f.start();
+    const second = await f.send();
+    assert.equal(first.untouched, false);
+    assert.equal(second.untouched, false);
+    assert.equal(encodes, 1);
+    assert.equal(f.calls[0].args[1].body, f.calls[1].args[1].body);
+    assert.equal(second.wire.stream, true);
+    assert.equal(second.wire.messages[0].content[0].text, READING_INSTRUCTION);
 });
 
 test('Request bodies remain readable, encoded requests bypass chained hooks, teardown restores the predecessor', async t => {

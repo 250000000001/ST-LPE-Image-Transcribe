@@ -127,7 +127,8 @@ export function createPanel({ document, settings, getLocale, getContext, onLangu
 
     const story = section('story');
     field(story, 'enabled', 'checkbox', null, 'enabledHint');
-    field(story, 'scope', 'select', ['latest-user', 'user', 'conversation'], () => `scopeHint.${settings.get().scope}`);
+    field(story, 'scope', 'select', ['full-prompt', 'latest-user', 'user', 'conversation'], () => `scopeHint.${settings.get().scope}`);
+    bind(add(story, 'p', 'lpe-it-hint'), 'payloadHint');
 
     const encoding = section('encoding');
     field(encoding, 'format', 'select', ['webp', 'jpeg', 'png']);
@@ -136,6 +137,7 @@ export function createPanel({ document, settings, getLocale, getContext, onLangu
     field(encoding, 'grayscale', 'checkbox', null, 'grayscaleHint');
     field(encoding, 'maxPayloadMb', 'range', null, 'capHint');
     field(encoding, 'overflowPolicy', 'select', ['warn-fallback', 'abort']);
+    bind(add(encoding, 'p', 'lpe-it-hint'), 'cacheHint');
 
     const typography = section('typography');
     for (const key of ['fontSize', 'lineHeight', 'pageWidth']) field(typography, key, 'range');

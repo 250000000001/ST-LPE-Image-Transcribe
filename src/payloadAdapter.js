@@ -1,4 +1,5 @@
-export const READING_INSTRUCTION = 'LPE Image Transcribe: Read the following text image pages in order as this message’s text. Continue the task without reprinting the pages.';
+export const READING_INSTRUCTION = 'Read these image pages in order as this message’s text; continue without reprinting them.';
+const LEGACY_READING_INSTRUCTION = 'LPE Image Transcribe: Read the following text image pages in order as this message’s text. Continue the task without reprinting the pages.';
 
 export function payloadShape(body) {
     if (Array.isArray(body?.messages)) return 'openai';
@@ -15,11 +16,13 @@ export function messageText(message) {
 
 export function hasTranscription(body) {
     const messages = Array.isArray(body?.messages) ? body.messages : body?.contents;
-    return Array.isArray(messages) && messages.some(message => messageText(message).includes(READING_INSTRUCTION));
+    const candidates = [...(Array.isArray(messages) ? messages : []), body?.systemInstruction, body?.system_instruction];
+    return candidates.some(message => [READING_INSTRUCTION, LEGACY_READING_INSTRUCTION]
+        .some(instruction => messageText(message).includes(instruction)));
 }
 
 function partsFor(message, shape) {
-    if (shape === 'gemini') return message?.parts;
+    if (shape === 'gemini') return typeof message === 'string' ? [{ text: message }] : message?.parts;
     if (typeof message?.content === 'string') return [{ type: 'text', text: message.content }];
     return message?.content;
 }
@@ -34,15 +37,23 @@ export function planPayload(body, scope) {
     const messages = body[key];
     const assistant = shape === 'openai' ? 'assistant' : 'model';
     const latestUser = messages.findLastIndex(message => message?.role === 'user');
+    const fullPrompt = scope === 'full-prompt';
     const slots = [];
     const camel = shape === 'gemini' && (Object.hasOwn(body, 'systemInstruction')
         || messages.some(message => Array.isArray(message?.parts) && message.parts.some(part => part?.inlineData)));
-    const selected = messages.map((message, index) => {
+
+    function select(message, index, system = false) {
         if (message?.tool_calls || message?.function_call || message?.prefix) return null;
-        if (message?.role !== 'user' && !(scope === 'conversation' && message?.role === assistant)) return null;
-        if (scope === 'latest-user' && index !== latestUser) return null;
-        // Continuation providers may require the last assistant message as a text prefill.
-        if (message.role === assistant && index === messages.length - 1) return null;
+        if (!system) {
+            if (fullPrompt) {
+                if (!['system', 'developer', 'user', assistant].includes(message?.role)) return null;
+            } else {
+                if (message?.role !== 'user' && !(scope === 'conversation' && message?.role === assistant)) return null;
+                if (scope === 'latest-user' && index !== latestUser) return null;
+            }
+            // Continuation providers may require the last assistant message as a text prefill.
+            if (message?.role === assistant && index === messages.length - 1) return null;
+        }
 
         const parts = partsFor(message, shape);
         if (!Array.isArray(parts)) return null;
@@ -55,29 +66,42 @@ export function planPayload(body, scope) {
             indices.set(partIndex, slots.push(part.text) - 1);
         }
         return indices.size ? { parts, indices } : null;
-    });
+    }
+
+    // Gemini system instructions precede contents in the effective prompt.
+    const systemKeys = fullPrompt && shape === 'gemini'
+        ? ['systemInstruction', 'system_instruction'].filter(field => Object.hasOwn(body, field)) : [];
+    const systems = systemKeys.map(field => select(body[field], -1, true));
+    const selected = messages.map((message, index) => select(message, index));
     if (!slots.length) return null;
 
-    function imagePart({ url, type }) {
+    function imagePart({ url, type }, useCamel = camel) {
         if (shape === 'openai') return { type: 'image_url', image_url: { url } };
         const data = url.slice(url.indexOf(',') + 1);
-        return camel ? { inlineData: { mimeType: type, data } } : { inline_data: { mime_type: type, data } };
+        return useCamel ? { inlineData: { mimeType: type, data } } : { inline_data: { mime_type: type, data } };
+    }
+
+    function rebuild(message, selection, useCamel, imageGroups) {
+        const { parts, indices } = selection;
+        const updated = parts.flatMap((part, partIndex) => {
+            if (!indices.has(partIndex)) return [part];
+            return [{ ...(shape === 'openai' ? { type: 'text' } : {}), text: READING_INSTRUCTION },
+                ...imageGroups[indices.get(partIndex)].map(image => imagePart(image, useCamel))];
+        });
+        if (typeof message === 'string') return { parts: updated };
+        return { ...message, [shape === 'openai' ? 'content' : 'parts']: updated };
     }
 
     return {
         slots,
         build(imageGroups) {
-            const next = messages.map((message, index) => {
-                if (!selected[index]) return message;
-                const { parts, indices } = selected[index];
-                const updated = parts.flatMap((part, partIndex) => {
-                    if (!indices.has(partIndex)) return [part];
-                    return [{ ...(shape === 'openai' ? { type: 'text' } : {}), text: READING_INSTRUCTION },
-                        ...imageGroups[indices.get(partIndex)].map(imagePart)];
-                });
-                return { ...message, [shape === 'openai' ? 'content' : 'parts']: updated };
+            const nextMessages = messages.map((message, index) => selected[index]
+                ? rebuild(message, selected[index], camel, imageGroups) : message);
+            const next = { ...body, [key]: nextMessages };
+            systemKeys.forEach((field, index) => {
+                if (systems[index]) next[field] = rebuild(body[field], systems[index], field === 'systemInstruction', imageGroups);
             });
-            return { ...body, [key]: next };
+            return next;
         },
     };
 }

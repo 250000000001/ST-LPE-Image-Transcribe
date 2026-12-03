@@ -103,3 +103,60 @@ export async function encodePage(page, { format, quality }, { grayscale }, canva
     });
     return { url, type, width: page.width, height: page.height };
 }
+
+export function contentHash(text) {
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; index++) {
+        hash = Math.imul(hash ^ text.charCodeAt(index), 0x01000193);
+    }
+    return `${(hash >>> 0).toString(16).padStart(8, '0')}:${text.length.toString(36)}`;
+}
+
+function cacheSource(page, step, settings) {
+    const text = typeof page?.text === 'string' ? page.text
+        : Array.isArray(page?.lines) ? page.lines.join('\n') : JSON.stringify(page) ?? '';
+    const typography = {
+        fontSize: settings.fontSize, lineHeight: settings.lineHeight, pageWidth: settings.pageWidth,
+        width: page?.width, height: page?.height, padding: page?.padding,
+        font: page?.font, renderedLineHeight: page?.lineHeight,
+    };
+    return JSON.stringify([text, typography, step.format, step.quality ?? null, Boolean(settings.grayscale)]);
+}
+
+// Cache encoded pages, not layouts: each adaptive format/quality attempt stays distinct.
+export function createRenderer({ layout = layoutText, encode = encodePage, maxEntries = 64 } = {}) {
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) throw new RangeError('Invalid renderer cache size');
+    const cache = new Map();
+    let hits = 0;
+    let misses = 0;
+
+    async function cachedEncode(page, step, settings) {
+        const source = cacheSource(page, step, settings);
+        const hash = contentHash(source);
+        const cached = cache.get(hash);
+        if (cached?.source === source) {
+            hits++;
+            cache.delete(hash);
+            cache.set(hash, cached);
+            return cached.value;
+        }
+
+        misses++;
+        const value = Promise.resolve().then(() => encode(page, step, settings));
+        cache.set(hash, { source, value });
+        while (cache.size > maxEntries) cache.delete(cache.keys().next().value);
+        try {
+            return await value;
+        } catch (error) {
+            if (cache.get(hash)?.value === value) cache.delete(hash);
+            throw error;
+        }
+    }
+
+    return {
+        layout,
+        encode: cachedEncode,
+        clearCache() { cache.clear(); hits = 0; misses = 0; },
+        get cacheStats() { return { hits, misses, size: cache.size, maxEntries }; },
+    };
+}

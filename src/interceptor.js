@@ -1,6 +1,6 @@
 import { byteLength, fitPayload } from './budget.js';
 import { hasTranscription, messageText, payloadShape, planPayload } from './payloadAdapter.js';
-import { encodePage, layoutText } from './renderer.js';
+import { createRenderer, encodePage, layoutText } from './renderer.js';
 
 const HOOK = Symbol.for('st-lpe-image-transcribe.fetch');
 const storyTypes = new Set(['normal', 'continue', 'regenerate', 'swipe']);
@@ -28,7 +28,8 @@ export function classifyRequest(body, { headers, turn, signal } = {}) {
     const sources = [...metadata.map(source => source && Object.fromEntries(Object.entries(source).filter(([key]) => (
         /^(?:type|generation_?type|source|origin|extension(?:_?id)?|caller|purpose|task|(?:is_?)?(?:quiet|background|auxiliary|dry_?run|worker|impersonate))$/i.test(key)
     )))), ...headerTags];
-    const prompt = messages.map(messageText);
+    const prompt = [...messages.map(messageText), messageText(body.systemInstruction), messageText(body.system_instruction)]
+        .filter(Boolean);
     if (clerk.test(messageText(body.systemInstruction ?? body.system_instruction))
         || prompt.some(text => clerk.test(text) || (text.includes('<current_state_json>') && text.includes('<latest_exchange>')))
         || sources.some(source => tagged(source, /lpe[-_ ]clerk/i))) return 'clerk';
@@ -63,6 +64,7 @@ export function installInterceptor({
 }) {
     const previous = target.fetch;
     if (target[HOOK]?.active || previous[HOOK]?.active) return () => {};
+    const renderer = createRenderer({ layout, encode });
 
     const source = context?.eventSource;
     const events = context?.eventTypes;
@@ -139,12 +141,12 @@ export function installInterceptor({
                         ticket.consumed = true;
                         const plan = planPayload(body, settings.scope);
                         if (plan) {
-                            const layouts = plan.slots.map(text => layout(text, settings));
+                            const layouts = plan.slots.map(text => renderer.layout(text, settings));
                             const result = await fitPayload({
                                 settings, pages: layouts.flat(), originalBytes: byteLength(original),
                                 encode(page, step, options) {
                                     signal?.throwIfAborted();
-                                    return encode(page, step, options);
+                                    return renderer.encode(page, step, options);
                                 },
                                 buildPayload(images) {
                                     let offset = 0;

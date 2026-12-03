@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSettings, defaults, normalizeSettings, SETTINGS_KEY } from '../src/settings.js';
 import { dictionary, resolveLocale, t } from '../src/i18n.js';
-import { wrapText, paginate } from '../src/renderer.js';
+import { createRenderer, wrapText, paginate } from '../src/renderer.js';
 import { byteLength, compressionSteps, fitPayload, MB } from '../src/budget.js';
-import { hasTranscription, planPayload } from '../src/payloadAdapter.js';
+import { hasTranscription, planPayload, READING_INSTRUCTION } from '../src/payloadAdapter.js';
 
 const image = { url: 'data:image/webp;base64,AAAA', type: 'image/webp' };
 test('settings clamp invalid values and migrate older field names', () => {
@@ -58,6 +58,67 @@ test('line layout wraps CJK punctuation, Latin words and grapheme clusters, then
     const graphemeWidth = text => [...new Intl.Segmenter().segment(text)].length;
     assert.deepEqual(wrapText('A👩‍🚀B', 2, graphemeWidth), ['A👩‍🚀', 'B']);
     assert.deepEqual(paginate(['one', 'two', 'three'], 2), [['one', 'two'], ['three']]);
+});
+
+test('renderer LRU reuses identical content and keys text, typography, format, quality, and grayscale', async () => {
+    let calls = 0;
+    const renderer = createRenderer({
+        maxEntries: 16,
+        async encode(_page, step) {
+            calls++;
+            return { ...image, type: `image/${step.format}`, calls };
+        },
+    });
+    const page = { lines: ['same text'], width: 960, height: 200, padding: 32, font: '25px sans-serif', lineHeight: 38 };
+    const step = { format: 'webp', quality: 0.75 };
+    const first = await renderer.encode(page, step, defaults);
+    assert.strictEqual(await renderer.encode(page, step, defaults), first);
+    assert.equal(calls, 1);
+    for (const [nextPage, nextStep, settings] of [
+        [{ ...page, lines: ['different text'] }, step, defaults],
+        [page, step, { ...defaults, fontSize: 26 }],
+        [page, { ...step, format: 'jpeg' }, defaults],
+        [page, { ...step, quality: 0.65 }, defaults],
+        [page, step, { ...defaults, grayscale: true }],
+    ]) await renderer.encode(nextPage, nextStep, settings);
+    assert.equal(calls, 6);
+    assert.strictEqual(await renderer.encode(page, step, defaults), first);
+    assert.equal(renderer.cacheStats.hits, 2);
+
+    let evictions = 0;
+    const lru = createRenderer({ maxEntries: 2, encode: async () => ({ ...image, call: ++evictions }) });
+    const pages = ['A', 'B', 'C'].map(text => ({ ...page, lines: [text] }));
+    await lru.encode(pages[0], step, defaults);
+    await lru.encode(pages[1], step, defaults);
+    await lru.encode(pages[0], step, defaults); // Refresh A; B becomes least recently used.
+    await lru.encode(pages[2], step, defaults);
+    await lru.encode(pages[1], step, defaults);
+    assert.equal(evictions, 4);
+    assert.equal(lru.cacheStats.size, 2);
+});
+
+test('cached adaptive attempts stay distinct, are reused, and still enforce the MB cap', async () => {
+    let calls = 0;
+    const renderer = createRenderer({
+        async encode(_page, step) {
+            calls++;
+            const type = `image/${step.format}`;
+            return { type, url: `data:${type};base64,${'A'.repeat(step.quality > 0.55 ? MB : 100)}` };
+        },
+    });
+    const options = {
+        settings: { ...defaults, maxPayloadMb: 1 }, pages: [{ lines: ['cached page'] }],
+        encode: renderer.encode, buildPayload: images => ({ images: images.map(item => item.url) }),
+    };
+    const first = await fitPayload(options);
+    assert.equal(first.status, 'processed');
+    assert.equal(first.step, 3);
+    assert.ok(first.bytes <= MB);
+    assert.equal(calls, 3);
+    const second = await fitPayload(options);
+    assert.equal(second.body, first.body);
+    assert.equal(calls, 3);
+    assert.equal(renderer.cacheStats.hits, 3);
 });
 
 test('adaptive compression steps down and counts exact UTF-8 request bytes and existing media', async () => {
@@ -120,6 +181,42 @@ test('OpenAI parts preserve media order, system text, tools, and assistant prefi
     assert.deepEqual(planPayload(body, 'latest-user').slots, ['latest']);
 });
 
+test('full-prompt OpenAI transcription includes system and history while preserving media, tools, stream, and prefill', () => {
+    const existing = { type: 'image_url', image_url: { url: 'data:image/png;base64,ZZZZ' } };
+    const toolCall = { role: 'assistant', content: 'calling', tool_calls: [{ id: 'call-1' }] };
+    const toolResult = { role: 'tool', content: 'tool output' };
+    const prefill = { role: 'assistant', content: 'prefill' };
+    const body = {
+        stream: true, tools: [{ type: 'function', function: { name: 'lookup' } }],
+        messages: [
+            { role: 'system', content: 'system rules' },
+            { role: 'user', content: 'first question' },
+            { role: 'assistant', content: 'previous reply' },
+            toolResult, toolCall,
+            { role: 'user', content: [{ type: 'text', text: 'latest' }, existing] },
+            prefill,
+        ],
+    };
+    const before = structuredClone(body);
+    const plan = planPayload(body, 'full-prompt');
+    assert.deepEqual(plan.slots, ['system rules', 'first question', 'previous reply', 'latest']);
+    const output = plan.build(plan.slots.map(() => [image]));
+    assert.deepEqual(body, before);
+    assert.strictEqual(output.tools, body.tools);
+    assert.equal(output.stream, true);
+    for (const index of [0, 1, 2]) {
+        assert.equal(output.messages[index].content[0].text, READING_INSTRUCTION);
+        assert.deepEqual(output.messages[index].content[1], { type: 'image_url', image_url: { url: image.url } });
+    }
+    assert.strictEqual(output.messages[3], toolResult);
+    assert.strictEqual(output.messages[4], toolCall);
+    assert.deepEqual(output.messages[5].content[1], { type: 'image_url', image_url: { url: image.url } });
+    assert.strictEqual(output.messages[5].content[2], existing);
+    assert.strictEqual(output.messages[6], prefill);
+    assert.deepEqual(planPayload({ messages: [{ role: 'developer', content: 'developer rules' }] }, 'full-prompt').slots,
+        ['developer rules']);
+});
+
 test('Gemini native parts preserve existing inline data and support snake and camel case', () => {
     const body = {
         contents: [{ role: 'user', parts: [{ text: 'latest' }, { inline_data: { mime_type: 'image/png', data: 'BBBB' } }] }],
@@ -133,4 +230,32 @@ test('Gemini native parts preserve existing inline data and support snake and ca
     const camel = { contents: [{ role: 'user', parts: [{ text: 'latest' }] }], systemInstruction: body.system_instruction };
     assert.deepEqual(planPayload(camel, 'user').build([[image]]).contents[0].parts[1],
         { inlineData: { mimeType: 'image/webp', data: 'AAAA' } });
+});
+
+test('full-prompt Gemini transcription converts camel and snake system instructions with matching inline data', () => {
+    for (const [field, inlineKey, mimeKey] of [
+        ['systemInstruction', 'inlineData', 'mimeType'],
+        ['system_instruction', 'inline_data', 'mime_type'],
+    ]) {
+        const existing = { [inlineKey]: { [mimeKey]: 'image/png', data: 'BBBB' } };
+        const body = {
+            stream: true, tools: [{ functionDeclarations: [] }],
+            [field]: { parts: [{ text: 'system rules' }] },
+            contents: [{ role: 'user', parts: [{ text: 'latest' }, existing] }],
+        };
+        const before = structuredClone(body);
+        const plan = planPayload(body, 'full-prompt');
+        assert.deepEqual(plan.slots, ['system rules', 'latest']);
+        const output = plan.build([[image], [image]]);
+        assert.deepEqual(body, before);
+        assert.strictEqual(output.tools, body.tools);
+        assert.equal(output.stream, true);
+        assert.equal(output[field].parts[0].text, READING_INSTRUCTION);
+        assert.deepEqual(output[field].parts[1], { [inlineKey]: { [mimeKey]: 'image/webp', data: 'AAAA' } });
+        assert.equal(output.contents[0].parts[0].text, READING_INSTRUCTION);
+        assert.deepEqual(output.contents[0].parts[1], { [inlineKey]: { [mimeKey]: 'image/webp', data: 'AAAA' } });
+        assert.strictEqual(output.contents[0].parts[2], body.contents[0].parts[1]);
+        assert.equal(hasTranscription(output), true);
+        assert.equal(planPayload(output, 'full-prompt'), null);
+    }
 });

@@ -12,7 +12,7 @@ export const defaults = Object.freeze({
     version: 1,
     language: 'auto',
     enabled: false,
-    scope: 'latest-user',
+    scope: 'full-prompt',
     format: 'webp',
     quality: 0.75,
     adaptiveCompression: true,
@@ -45,7 +45,7 @@ export function normalizeSettings(raw) {
     const result = {
         version: defaults.version,
         language: choice(data.language, ['auto', 'en', 'zh'], defaults.language),
-        scope: choice(data.scope, ['latest-user', 'user', 'conversation'], defaults.scope),
+        scope: choice(data.scope, ['full-prompt', 'latest-user', 'user', 'conversation'], defaults.scope),
         format: choice(data.format === 'jpg' ? 'jpeg' : data.format, ['webp', 'jpeg', 'png'], defaults.format),
         overflowPolicy: choice(data.overflowPolicy, ['warn-fallback', 'abort'], defaults.overflowPolicy),
         enabled: boolean(data.enabled, defaults.enabled),
